@@ -1,0 +1,210 @@
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main ]
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        service: [claims-service, verification-service, settlement-service]
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: '18'
+        cache: 'npm'
+        cache-dependency-path: ${{ matrix.service }}/package-lock.json
+
+    - name: Install dependencies
+      run: |
+        cd ${{ matrix.service }}
+        npm ci
+
+    - name: Run linting
+      run: |
+        cd ${{ matrix.service }}
+        npm run lint || echo "Linting not configured"
+
+    - name: Run tests
+      run: |
+        cd ${{ matrix.service }}
+        npm test
+
+    - name: Generate coverage report
+      run: |
+        cd ${{ matrix.service }}
+        npm run test:coverage || echo "Coverage not configured"
+
+  build-and-push:
+    needs: test
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    
+    strategy:
+      matrix:
+        service: [claims-service, verification-service, settlement-service]
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@v3
+
+    - name: Log in to Container Registry
+      uses: docker/login-action@v3
+      with:
+        registry: ${{ env.REGISTRY }}
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+
+    - name: Extract metadata
+      id: meta
+      uses: docker/metadata-action@v5
+      with:
+        images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}/${{ matrix.service }}
+        tags: |
+          type=ref,event=branch
+          type=ref,event=pr
+          type=sha,prefix={{branch}}-
+          type=raw,value=latest,enable={{is_default_branch}}
+
+    - name: Build and push Docker image
+      uses: docker/build-push-action@v5
+      with:
+        context: ./${{ matrix.service }}
+        push: true
+        tags: ${{ steps.meta.outputs.tags }}
+        labels: ${{ steps.meta.outputs.labels }}
+        cache-from: type=gha
+        cache-to: type=gha,mode=max
+
+  security-scan:
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    
+    strategy:
+      matrix:
+        service: [claims-service, verification-service, settlement-service]
+    
+    steps:
+    - name: Run Trivy vulnerability scanner
+      uses: aquasecurity/trivy-action@master
+      with:
+        image-ref: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}/${{ matrix.service }}:latest
+        format: 'sarif'
+        output: 'trivy-results.sarif'
+
+    - name: Upload Trivy scan results to GitHub Security tab
+      uses: github/codeql-action/upload-sarif@v2
+      if: always()
+      with:
+        sarif_file: 'trivy-results.sarif'
+
+  deploy-staging:
+    needs: [build-and-push, security-scan]
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/develop'
+    environment: staging
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Configure kubectl
+      uses: azure/k8s-set-context@v3
+      with:
+        method: kubeconfig
+        kubeconfig: ${{ secrets.KUBE_CONFIG_STAGING }}
+
+    - name: Deploy to staging
+      run: |
+        # Update image tags in Kubernetes manifests
+        sed -i "s|image: insurance-claims/claims-service:latest|image: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}/claims-service:develop|g" k8s/claims-deployment.yaml
+        sed -i "s|image: insurance-claims/verification-service:latest|image: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}/verification-service:develop|g" k8s/verification-deployment.yaml
+        sed -i "s|image: insurance-claims/settlement-service:latest|image: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}/settlement-service:develop|g" k8s/settlement-deployment.yaml
+        
+        # Apply Kubernetes manifests
+        kubectl apply -f k8s/
+
+    - name: Wait for deployment
+      run: |
+        kubectl rollout status deployment/claims-service --timeout=300s
+        kubectl rollout status deployment/verification-service --timeout=300s
+        kubectl rollout status deployment/settlement-service --timeout=300s
+
+  deploy-production:
+    needs: [build-and-push, security-scan]
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    environment: production
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Configure kubectl
+      uses: azure/k8s-set-context@v3
+      with:
+        method: kubeconfig
+        kubeconfig: ${{ secrets.KUBE_CONFIG_PRODUCTION }}
+
+    - name: Deploy to production
+      run: |
+        # Update image tags in Kubernetes manifests
+        sed -i "s|image: insurance-claims/claims-service:latest|image: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}/claims-service:latest|g" k8s/claims-deployment.yaml
+        sed -i "s|image: insurance-claims/verification-service:latest|image: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}/verification-service:latest|g" k8s/verification-deployment.yaml
+        sed -i "s|image: insurance-claims/settlement-service:latest|image: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}/settlement-service:latest|g" k8s/settlement-deployment.yaml
+        
+        # Apply Kubernetes manifests
+        kubectl apply -f k8s/
+
+    - name: Wait for deployment
+      run: |
+        kubectl rollout status deployment/claims-service --timeout=300s
+        kubectl rollout status deployment/verification-service --timeout=300s
+        kubectl rollout status deployment/settlement-service --timeout=300s
+
+    - name: Run smoke tests
+      run: |
+        # Wait for services to be ready
+        sleep 30
+        
+        # Test health endpoints
+        kubectl port-forward service/claims-service 3001:3001 &
+        kubectl port-forward service/verification-service 3002:3002 &
+        kubectl port-forward service/settlement-service 3003:3003 &
+        
+        sleep 10
+        
+        curl -f http://localhost:3001/health || exit 1
+        curl -f http://localhost:3002/health || exit 1
+        curl -f http://localhost:3003/health || exit 1
+
+  notify:
+    needs: [deploy-staging, deploy-production]
+    runs-on: ubuntu-latest
+    if: always()
+    
+    steps:
+    - name: Notify deployment status
+      uses: 8398a7/action-slack@v3
+      with:
+        status: ${{ job.status }}
+        channel: '#deployments'
+        webhook_url: ${{ secrets.SLACK_WEBHOOK }}
+      if: always()

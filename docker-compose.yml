@@ -1,0 +1,167 @@
+version: '3.8'
+
+services:
+  # Zookeeper for Kafka
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.4.0
+    hostname: zookeeper
+    container_name: zookeeper
+    ports:
+      - "2181:2181"
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    networks:
+      - insurance-network
+
+  # Kafka
+  kafka:
+    image: confluentinc/cp-kafka:7.4.0
+    hostname: kafka
+    container_name: kafka
+    depends_on:
+      - zookeeper
+    ports:
+      - "9092:9092"
+      - "9101:9101"
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: 'zookeeper:2181'
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_JMX_PORT: 9101
+      KAFKA_JMX_HOSTNAME: localhost
+    networks:
+      - insurance-network
+
+  # MongoDB
+  mongo:
+    image: mongo:6.0
+    hostname: mongo
+    container_name: mongo
+    ports:
+      - "27017:27017"
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: admin
+      MONGO_INITDB_ROOT_PASSWORD: password123
+      MONGO_INITDB_DATABASE: insurance_claims
+    volumes:
+      - mongo_data:/data/db
+      - ./mongo-init.js:/docker-entrypoint-initdb.d/mongo-init.js:ro
+    networks:
+      - insurance-network
+
+  # Redis
+  redis:
+    image: redis:7-alpine
+    hostname: redis
+    container_name: redis
+    ports:
+      - "6379:6379"
+    command: redis-server --appendonly yes
+    volumes:
+      - redis_data:/data
+    networks:
+      - insurance-network
+
+  # Claims Service
+  claims-service:
+    build:
+      context: ./claims-service
+      dockerfile: Dockerfile
+    hostname: claims-service
+    container_name: claims-service
+    ports:
+      - "3001:3001"
+    environment:
+      - NODE_ENV=production
+      - PORT=3001
+      - MONGODB_URI=mongodb://mongo:27017/insurance_claims
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - KAFKA_BROKERS=kafka:29092
+      - KAFKA_CLIENT_ID=claims-service
+      - KAFKA_GROUP_ID=claims-service-group
+    depends_on:
+      - mongo
+      - redis
+      - kafka
+    networks:
+      - insurance-network
+    restart: unless-stopped
+
+  # Verification Service
+  verification-service:
+    build:
+      context: ./verification-service
+      dockerfile: Dockerfile
+    hostname: verification-service
+    container_name: verification-service
+    ports:
+      - "3002:3002"
+    environment:
+      - NODE_ENV=production
+      - PORT=3002
+      - MONGODB_URI=mongodb://mongo:27017/insurance_claims
+      - KAFKA_BROKERS=kafka:29092
+      - KAFKA_CLIENT_ID=verification-service
+      - KAFKA_GROUP_ID=verification-service-group
+      - MAX_AUTO_VERIFY_AMOUNT=50000
+    depends_on:
+      - mongo
+      - kafka
+    networks:
+      - insurance-network
+    restart: unless-stopped
+
+  # Settlement Service
+  settlement-service:
+    build:
+      context: ./settlement-service
+      dockerfile: Dockerfile
+    hostname: settlement-service
+    container_name: settlement-service
+    ports:
+      - "3003:3003"
+    environment:
+      - NODE_ENV=production
+      - PORT=3003
+      - MONGODB_URI=mongodb://mongo:27017/insurance_claims
+      - KAFKA_BROKERS=kafka:29092
+      - KAFKA_CLIENT_ID=settlement-service
+      - KAFKA_GROUP_ID=settlement-service-group
+      - SETTLEMENT_PERCENTAGE=0.8
+    depends_on:
+      - mongo
+      - kafka
+    networks:
+      - insurance-network
+    restart: unless-stopped
+
+  # Kafka UI for monitoring
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    hostname: kafka-ui
+    container_name: kafka-ui
+    ports:
+      - "8080:8080"
+    environment:
+      KAFKA_CLUSTERS_0_NAME: local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092
+      KAFKA_CLUSTERS_0_ZOOKEEPER: zookeeper:2181
+    depends_on:
+      - kafka
+    networks:
+      - insurance-network
+
+volumes:
+  mongo_data:
+  redis_data:
+
+networks:
+  insurance-network:
+    driver: bridge
